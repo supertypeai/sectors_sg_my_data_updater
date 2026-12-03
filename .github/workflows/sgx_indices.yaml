@@ -1,0 +1,78 @@
+name: Update SGX Index Data
+
+on:
+  schedule:
+    # Levels: 10:30 UTC = 18:30 SGT, weekday evenings after the SGX session closes (17:00 SGT).
+    - cron: "30 10 * * 1-5"
+    # Membership + hygiene: Saturday 02:00 UTC. SGX reviews indices quarterly; weekly is
+    # enough to catch a rebalance and cheap enough to always run.
+    - cron: "0 2 * * 6"
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "levels | membership | prune | all"
+        required: true
+        default: "all"
+      since:
+        description: "Backfill start date (YYYY-MM-DD). Empty = incremental; 2019-01-02 = full history"
+        required: false
+        default: ""
+
+# One run at a time: the upserts are idempotent, but two overlapping runs would double
+# the write volume and interleave their logs for no benefit.
+concurrency:
+  group: sgx-indices
+  cancel-in-progress: false
+
+jobs:
+  update-sgx-indices:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository content
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        # pytest is test-only and deliberately not in requirements.txt (that file is the
+        # runtime set), so the CI job installs it alongside.
+        run: pip install -r requirements.txt pytest
+
+      - name: Unit tests (no DB, no network)
+        run: |
+          python -m pytest tests/test_sgx_index_daily.py \
+                           tests/test_sgx_index_membership.py \
+                           tests/test_sgx_index_prune.py -q
+
+      # Levels first: an index code must exist in index_daily_data before a company can be
+      # tagged with it. Prune runs before levels so a stale null row cannot shadow a real close.
+      - name: Prune unusable rows
+        if: github.event.schedule == '0 2 * * 6' || inputs.mode == 'prune' || inputs.mode == 'all'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python sgx_scrape/sgx_index_prune.py --write --yes
+
+      - name: Update index levels
+        if: github.event.schedule == '30 10 * * 1-5' || inputs.mode == 'levels' || inputs.mode == 'all'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          if [ -n "${{ inputs.since }}" ]; then
+            python sgx_scrape/sgx_index_daily.py --since "${{ inputs.since }}" --write --yes
+          else
+            python sgx_scrape/sgx_index_daily.py --incremental --write --yes
+          fi
+
+      - name: Update index membership
+        if: github.event.schedule == '0 2 * * 6' || inputs.mode == 'membership' || inputs.mode == 'all'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python sgx_scrape/sgx_index_membership.py --write --yes
