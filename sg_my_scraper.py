@@ -1,4 +1,5 @@
 import argparse
+import bisect
 import concurrent.futures
 import datetime
 import json
@@ -515,6 +516,14 @@ def update_historical_dividends(data_prep: pd.DataFrame, country):
                 d.strftime(date_format): float(c) for d, c in zip(hist.index, hist["Close"])
             }
 
+            # A payment's yield is on the close before the ex-date: the ex-date
+            # close has already dropped by the payout (BRD 2023-02-07: 69% vs 41%).
+            close_dates = sorted(close_map)
+
+            def prior_close(ex_date):
+                i = bisect.bisect_left(close_dates, ex_date)
+                return close_map[close_dates[i - 1]] if i else close_map.get(ex_date)
+
             historical_dividends = []
             for year, group in dividends_df.groupby("year"):
                 breakdown = []
@@ -525,7 +534,7 @@ def update_historical_dividends(data_prep: pd.DataFrame, country):
                 for _, row_div in group.iterrows():
                     ex_date = row_div["Date"].strftime(date_format)
                     raw_amount = float(row_div["Dividend"])
-                    close = close_map.get(ex_date)
+                    close = prior_close(ex_date)
                     div_yield = round(raw_amount / close, 5) if close else np.nan
                     if pd.notna(div_yield):
                         year_yields.append(div_yield)
