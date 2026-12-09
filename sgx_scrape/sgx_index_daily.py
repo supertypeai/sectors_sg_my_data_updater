@@ -326,6 +326,9 @@ def main() -> int:
     parser.add_argument("--csv", help="write the rows to this CSV instead of the DB")
     parser.add_argument("--write", action="store_true", help="upsert to the DB")
     parser.add_argument("--yes", action="store_true", help="confirm the write without a prompt")
+    parser.add_argument("--fail-on-lag", action="store_true",
+                        help="exit 1 when a code trails the reference beyond its allowed lag "
+                             "(otherwise only warn: an early pass can precede the Next 50 close)")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
@@ -350,7 +353,8 @@ def main() -> int:
 
     behind = sessions_behind(records, codes)
     for code, n in behind.items():
-        logger.error(f"{code} is {n} {REFERENCE} session(s) behind (allowed {ALLOWED_LAG.get(code, 0)})")
+        logger.log(logging.ERROR if args.fail_on_lag else logging.WARNING,
+                   f"{code} is {n} {REFERENCE} session(s) behind (allowed {ALLOWED_LAG.get(code, 0)})")
 
     if args.csv:
         import csv
@@ -378,7 +382,7 @@ def main() -> int:
     written = upsert_records(records, create_supabase())
     logger.info(f"=== Done. {written} rows upserted into '{TABLE}' ===")
     # After the write, so what did arrive is kept; the exit code is what alerts.
-    return 1 if behind else 0
+    return 1 if behind and args.fail_on_lag else 0
 
 
 if __name__ == "__main__":
