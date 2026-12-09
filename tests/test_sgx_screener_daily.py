@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sgx_scrape"))
 
 import sgx_screener_scraper_daily as scraper
 
-ALL_KINDS = {"stocks", "reits", "businesstrusts", "adrs"}
+ALL_KINDS = {"stocks", "reits", "businesstrusts", "adrs", "retailpreferenceshares"}
 
 
 def _bar(close: str, date: str = "20260916_170000"):

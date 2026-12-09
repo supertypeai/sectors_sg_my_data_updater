@@ -143,6 +143,68 @@ def test_union_of_sources_does_not_double_count_a_shared_component():
     assert abs(merged[0]["dividend"] - 0.01816) < 1e-9
 
 
+def test_scrip_filing_fills_a_date_nothing_else_priced():
+    # B73 2026-05-14: corporateactions only says "1 Cash Options" (no row), and
+    # the amount lives in the CACT19 scrip-election filing.
+    scrip = [{"symbol": "B73.SI", "date": "2026-05-14", "dividend": 0.004,
+              "source": "sgx_cact", "_sub": ca.SCRIP_SUB}]
+    merged = ca.merge_dividend_sources([], scrip, complete_cact_dates=True)
+    assert [(r["date"], r["dividend"]) for r in merged] == [("2026-05-14", 0.004)]
+    assert "_sub" not in merged[0]
+
+
+def test_scrip_filing_never_adds_to_a_priced_date():
+    # D05 2016-05-05 is filed under CACT06 and CACT19 with the same 0.30, and
+    # M44U 2014-07-25 is priced by corporateactions (gross) while CACT19 says
+    # net: summing either pair stores nearly double.
+    corp = [{"symbol": "M44U.SI", "date": "2014-07-25", "dividend": 0.019,
+             "_components": [0.019], "source": "sgx_corporateactions"}]
+    cact = [{"symbol": "M44U.SI", "date": "2014-07-25", "dividend": 0.017113,
+             "source": "sgx_cact", "_sub": ca.SCRIP_SUB},
+            {"symbol": "D05.SI", "date": "2016-05-05", "dividend": 0.3,
+             "source": "sgx_cact", "_sub": "CACT06"},
+            {"symbol": "D05.SI", "date": "2016-05-05", "dividend": 0.3,
+             "source": "sgx_cact", "_sub": ca.SCRIP_SUB}]
+    merged = {r["symbol"]: r["dividend"]
+              for r in ca.merge_dividend_sources(corp, cact, complete_cact_dates=True)}
+    assert merged == {"M44U.SI": 0.019, "D05.SI": 0.3}
+
+
+def test_scrip_filing_next_to_a_priced_date_is_the_same_dividend():
+    # OXMU 2021-07-02 (CACT19) sits a day after the priced 2021-07-01; ME8U's
+    # 2019-01-29 is a genuine distribution 20 days before the priced 02-18.
+    cact = [{"symbol": "OXMU.SI", "date": "2021-07-01", "dividend": 0.0287,
+             "source": "sgx_cact", "_sub": "CACT06"},
+            {"symbol": "OXMU.SI", "date": "2021-07-02", "dividend": 0.0595,
+             "source": "sgx_cact", "_sub": ca.SCRIP_SUB},
+            {"symbol": "ME8U.SI", "date": "2019-01-29", "dividend": 0.0307,
+             "source": "sgx_cact", "_sub": ca.SCRIP_SUB}]
+    corp = [{"symbol": "ME8U.SI", "date": "2019-02-18", "dividend": 0.0171,
+             "_components": [0.0171], "source": "sgx_corporateactions"}]
+    merged = {(r["symbol"], r["date"]): r["dividend"]
+              for r in ca.merge_dividend_sources(corp, cact, complete_cact_dates=True)}
+    assert merged == {("OXMU.SI", "2021-07-01"): 0.0287, ("ME8U.SI", "2019-01-29"): 0.0307,
+                      ("ME8U.SI", "2019-02-18"): 0.0171}
+
+
+def test_scrip_replacements_keep_only_the_last_broadcast_ex_date(monkeypatch):
+    # B73 2020: one ref re-broadcast with Ex Dates 04/05, 24/06 and 01/07; the
+    # last broadcast (24/06) is the settled one.
+    client = ca.AnnouncementClient.__new__(ca.AnnouncementClient)
+    ex_by_url = {"u1": "04/05/2020", "u2": "01/07/2020", "u3": "24/06/2020"}
+    monkeypatch.setattr(client, "list", lambda sub, **kw: [
+        {"url": u, "title": "Scrip", "submission_date": "20200220", "broadcast_date_time": t,
+         "issuers": [{"stock_code": "AAA"}]}
+        for u, t in (("u1", 1), ("u2", 2), ("u3", 3))])
+    monkeypatch.setattr(client, "detail", lambda url: {
+        "Corporate Action Reference": "REF1", "Ex Date": ex_by_url[url],
+        "Net Rate (Per Share)": "SGD 0.005", "Gross Rate (Per Share)": "SGD 0.005",
+    })
+    out = ca.cact_records(client, {ca.SCRIP_SUB: "dividend"}, {"AAA"}, {"AAA.SI": "SGD"},
+                         rates={"SGD": 1.0})
+    assert [r["date"] for r in out["sgx_dividend"]] == ["2020-06-24"]
+
+
 def test_combine_same_day_prefers_a_stated_total_over_components():
     # XZL 2025-03-06 arrives as 0.00248, 0.006 and their total 0.00848.
     assert abs(ca.combine_same_day([0.00248, 0.006, 0.00848]) - 0.00848) < 1e-9

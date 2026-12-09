@@ -371,11 +371,12 @@ def _fetch_currency_maps(api_symbols: list[str]) -> dict:
 def _historic_kinds(is_reit: bool) -> list[str]:
     """SGX serves history per security type and returns an empty list for the
     wrong one. Business and stapled trusts live under 'businesstrusts' whatever
-    their sector says, and depositary receipts under 'adrs'. Sector only hints
-    at the likely type, so every type is tried before giving up."""
+    their sector says, depositary receipts under 'adrs' and retail preference
+    shares (C70) under 'retailpreferenceshares'. Sector only hints at the likely
+    type, so every type is tried before giving up."""
     if is_reit:
-        return ["reits", "businesstrusts", "stocks", "adrs"]
-    return ["stocks", "businesstrusts", "reits", "adrs"]
+        return ["reits", "businesstrusts", "stocks", "adrs", "retailpreferenceshares"]
+    return ["stocks", "businesstrusts", "reits", "adrs", "retailpreferenceshares"]
 
 
 def _fetch_historic_single(symbol: str, period: str, is_reit: bool = False, fx: float = 1.0) -> pd.DataFrame:
@@ -408,7 +409,7 @@ def _fetch_historic_single(symbol: str, period: str, is_reit: bool = False, fx: 
         if not records:
             logger.warning(
                 f"[{symbol}] no history on any security type"
-                + (f" ({errors} of 4 errored)" if errors else "")
+                + (f" ({errors} of {len(_historic_kinds(is_reit))} errored)" if errors else "")
             )
             return pd.DataFrame()
         df = pd.DataFrame(records)

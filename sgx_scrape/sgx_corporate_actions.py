@@ -82,7 +82,16 @@ CACT_SPECS = {
     "CACT01": "bonus",   # Bonus Issue / Capitalisation
     "CACT18": "rights",  # Rights
 }
-CACT06_SPEC = {"CACT06": "dividend"}
+SCRIP_SUB = "CACT19"  # scrip election / DRP: same cash-rate fields as CACT06
+# A dividend paid with a scrip option is filed under CACT19, and corporateactions
+# only has a "N Cash Options" stub for it, so REIT/trust distributions (B73, O10,
+# P40U, ...) never reach CACT06. CACT19 is a fallback for ex-dates neither
+# corporateactions nor CACT06 priced, nor priced within SCRIP_DUP_DAYS (the same
+# dividend with a shifted ex-date, OXMU 2021-07-01/02): adding it on top would
+# double the amount (D05 2016-05-05, M44U 2014-07-25). Genuine neighbouring
+# distributions are weeks apart (ME8U 2019-01-29 and 02-18).
+SCRIP_DUP_DAYS = 5
+CACT06_SPEC = {"CACT06": "dividend", SCRIP_SUB: "dividend"}
 CACT_START = "20140101_000000"  # CACT21/CACT17 floor; older splits only exist as ratios
 
 CURRENCY_RE = re.compile(r"(SGD|USD|HKD|MYR|THB|CNY|AUD|EUR|GBP|JPY|CHF|TWD|IDR|PHP)")
@@ -734,14 +743,21 @@ def cact_records(client, spec_map, wanted, counter_currency=None,
                 # One corporate-action ref can cover several filings: the same
                 # dividend offered in two currencies, or a replacement. Key on
                 # the announced dates as well so they do not collapse.
+                # A scrip filing is replaced several times with a moving Ex Date
+                # (B73 2020: 04/05, 24/06, 01/07 under one ref), so only the
+                # last broadcast counts and the dates stay out of its key.
+                scrip = sub == SCRIP_SUB
+                stamp = (sub, (ann.get("broadcast_date_time") or 0) if scrip
+                         else ann["submission_date"])
                 for code in codes:
                     key = (kind, code, ref,
-                           fields.get("Ex Date"), fields.get("Record Date"),
+                           None if scrip else fields.get("Ex Date"),
+                           None if scrip else fields.get("Record Date"),
                            fields.get("Option Currency"),
                            fields.get("Gross Rate (Per Share)"))
                     previous = best.get(key)
-                    if previous is None or ann["submission_date"] > previous["submitted"]:
-                        best[key] = {"fields": fields, "submitted": ann["submission_date"],
+                    if previous is None or stamp > previous["submitted"]:
+                        best[key] = {"fields": fields, "submitted": stamp,
                                      "code": code, "kind": kind, "sub": sub}
 
     out = defaultdict(list)
@@ -772,6 +788,7 @@ def cact_records(client, spec_map, wanted, counter_currency=None,
                 # and holds the same value for every row.
                 "reference": f.get("Corporate Action Reference"),
                 "_counter_currency": counter_currency.get(symbol),
+                "_sub": entry["sub"],
             })
 
         elif kind == "bonus":
@@ -998,6 +1015,20 @@ def merge_dividend_sources(corp_rows, cact_rows, complete_cact_dates=False):
         corp_by[(r["symbol"], r["date"])].append(r)
     for r in cact_rows:
         cact_by[(r["symbol"], r["date"])].append(r)
+    scrip_only = []
+    for key in list(cact_by):
+        primary = [r for r in cact_by[key] if r.get("_sub") != SCRIP_SUB]
+        if primary:
+            cact_by[key] = primary
+        else:
+            scrip_only.append(key)
+    priced = defaultdict(list)
+    for symbol, date in set(corp_by) | (set(cact_by) - set(scrip_only)):
+        priced[symbol].append(datetime.date.fromisoformat(date))
+    for symbol, date in scrip_only:
+        day = datetime.date.fromisoformat(date)
+        if any(abs((day - d).days) <= SCRIP_DUP_DAYS for d in priced[symbol]):
+            del cact_by[(symbol, date)]
 
     merged = []
     downgraded = 0
@@ -1025,6 +1056,7 @@ def merge_dividend_sources(corp_rows, cact_rows, complete_cact_dates=False):
         base = dict((cact_by.get(key) or corp_by[key])[0])
         base.pop("_counter_currency", None)
         base.pop("_components", None)
+        base.pop("_sub", None)
         base["dividend"] = combine_same_day(components)
         merged.append(base)
     if downgraded:

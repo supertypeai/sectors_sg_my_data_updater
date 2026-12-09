@@ -32,7 +32,9 @@ class _FakeTicker:
 
 
 DIVIDENDS = {pd.Timestamp("2024-03-21"): 0.16, pd.Timestamp("2024-08-22"): 0.06}
-CLOSES = {pd.Timestamp("2024-03-21"): 4.0, pd.Timestamp("2024-08-22"): 3.0}
+# The ex-date close has already dropped by the payout; yields use the day before.
+CLOSES = {pd.Timestamp("2024-03-20"): 4.0, pd.Timestamp("2024-03-21"): 3.84,
+          pd.Timestamp("2024-08-21"): 3.0, pd.Timestamp("2024-08-22"): 2.94}
 
 
 def _run(monkeypatch, currency, rates):
