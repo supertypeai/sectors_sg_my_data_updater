@@ -126,6 +126,39 @@ def test_sg_date_survives_a_date_only_stamp():
     assert index.to_records(".STI", "x", [_row(10.0, "20261127")])[0]["date"] == "2026-11-27"
 
 
+def _recs(code, *days):
+    return [{"index_code": code, "date": d, "price": 1.0} for d in days]
+
+
+def test_next_50_may_trail_sti_by_one_session_but_not_two():
+    sti = _recs("STI", "2026-12-04", "2026-12-07", "2026-12-08")
+    one = sti + _recs("SGN50N", "2026-12-04", "2026-12-07") + _recs("SGN50LN", "2026-12-07")
+    assert index.sessions_behind(one, [".STI", "SGN50N", "SGN50LN"]) == {}
+    two = sti + _recs("SGN50N", "2026-12-04") + _recs("SGN50LN", "2026-12-04")
+    assert index.sessions_behind(two, [".STI", "SGN50N", "SGN50LN"]) == {"SGN50N": 2, "SGN50LN": 2}
+
+
+def test_a_tracked_code_with_no_rows_is_behind():
+    sti = _recs("STI", "2026-12-07", "2026-12-08")
+    assert index.sessions_behind(sti + _recs("SGN50N", "2026-12-07"), [".STI", "SGN50N", "SGN50LN"]) == {"SGN50LN": 2}
+
+
+def test_lag_is_not_judged_without_the_reference():
+    assert index.sessions_behind(_recs("SGN50N", "2026-12-07"), [".STI", "SGN50N"]) == {}
+
+
+@pytest.mark.parametrize("flags, exit_code", [([], 0), (["--fail-on-lag"], 1)])
+def test_lag_only_fails_the_run_when_asked(monkeypatch, flags, exit_code):
+    lagging = (_recs("STI", "2026-12-04", "2026-12-07", "2026-12-08")
+               + _recs("SGN50N", "2026-12-04") + _recs("SGN50LN", "2026-12-04"))
+    monkeypatch.setattr(index, "collect", lambda *a, **k: (lagging, {}))
+    monkeypatch.setattr(index, "create_supabase", lambda: None)
+    monkeypatch.setattr(index, "upsert_records", lambda records, client: len(records))
+    monkeypatch.setattr(sys, "argv", ["sgx_index_daily.py", "--codes", ".STI", "SGN50N", "SGN50LN",
+                                      "--write", "--yes", *flags])
+    assert index.main() == exit_code
+
+
 def test_last_date_reads_the_stamp():
     assert index.last_date([_row(1.0, "20261127_092000")]) == date(2026, 11, 27)
     assert index.last_date([]) is None

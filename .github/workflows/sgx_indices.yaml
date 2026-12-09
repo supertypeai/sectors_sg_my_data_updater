@@ -4,6 +4,10 @@ on:
   schedule:
     # Levels: 10:30 UTC = 18:30 SGT, weekday evenings after the SGX session closes (17:00 SGT).
     - cron: "30 10 * * 1-5"
+    # Second pass at 07:30 SGT: the Next 50 closes for a session are published the following
+    # afternoon, and a delayed first run can start before that. Only this pass (and manual
+    # runs) exits non-zero when a Next 50 series is more than one session behind STI.
+    - cron: "30 23 * * 1-5"
     # Membership + hygiene: Saturday 02:00 UTC. SGX reviews indices quarterly; weekly is
     # enough to catch a rebalance and cheap enough to always run.
     - cron: "0 2 * * 6"
@@ -59,15 +63,18 @@ jobs:
         run: python sgx_scrape/sgx_index_prune.py --write --yes
 
       - name: Update index levels
-        if: github.event.schedule == '30 10 * * 1-5' || inputs.mode == 'levels' || inputs.mode == 'all'
+        if: github.event.schedule == '30 10 * * 1-5' || github.event.schedule == '30 23 * * 1-5' || inputs.mode == 'levels' || inputs.mode == 'all'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
+          # Only the 23:30 pass and manual runs fail on lag; at 10:30 the Next 50 close may not be out.
+          LAG=--fail-on-lag
+          [ "${{ github.event.schedule }}" = "30 10 * * 1-5" ] && LAG=
           if [ -n "${{ inputs.since }}" ]; then
-            python sgx_scrape/sgx_index_daily.py --since "${{ inputs.since }}" --write --yes
+            python sgx_scrape/sgx_index_daily.py --since "${{ inputs.since }}" --write --yes $LAG
           else
-            python sgx_scrape/sgx_index_daily.py --incremental --write --yes
+            python sgx_scrape/sgx_index_daily.py --incremental --write --yes $LAG
           fi
 
       - name: Update index membership
