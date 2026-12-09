@@ -15,6 +15,7 @@ warnings.filterwarnings('ignore')
 import time
 from random import uniform
 from symbol_utils import bare_symbol, db_symbol, mirror_frame
+from dividend_utils import forward_dividend as derive_forward_dividend, last_price
 
 # Symbols are stored with their exchange suffix ("D05.SI"); Yahoo tickers are
 # built from the bare code, so strip before re-appending one.
@@ -282,8 +283,6 @@ def fetch_highlight_data(stock, currency, country_code,resp):
             else:
                 dividend = np.nan
 
-        row_list.append(dividend)
-
         try:
             dividend_yield = ticker.info['dividendYield'] / 100
         except Exception as de:
@@ -294,6 +293,18 @@ def fetch_highlight_data(stock, currency, country_code,resp):
             else:
                 dividend_yield = np.nan
 
+        # Yahoo often publishes only the yield, with dividendRate missing or 0. Storing 0 as
+        # the per-share amount then reports "unknown" as a measured 0.00% (Guard #18), so the
+        # amount is derived from the yield; 0 survives only when the yield is 0 too, i.e. the
+        # company paid nothing in the last year (176 such rows on 2026-12-09).
+        try:
+            fx = resp[data_currency][currency] if data_currency != currency else 1.0
+        except Exception:
+            fx = np.nan  # no conversion rate: leave the vendor value alone, do not guess
+
+        dividend = derive_forward_dividend(dividend, dividend_yield, last_price(ticker.info), fx)
+
+        row_list.append(dividend)
         row_list.append(dividend_yield)
 
         for metrics in ['profitMargins', "operatingMargins", "grossMargins", "quickRatio", "currentRatio", "debtToEquity", "payoutRatio", "trailingEps"]:
@@ -351,6 +362,8 @@ def main():
     parser.add_argument('country', type=str, help='Specify the Country Type the Pipeline will be ran')
     parser.add_argument("fetch_type", type=str, help='Specify Pipeline Period (Weekly/monthly/historical)')
     parser.add_argument('--specific', nargs='+', help='Only process specific symbols (e.g. TCPD TATD)')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='Fetch and transform, print the rows, write nothing to the database')
 
     args = parser.parse_args()
 
@@ -376,6 +389,13 @@ def main():
     url_supabase = os.environ.get("SUPABASE_URL")
     key = os.environ.get("SUPABASE_KEY")
     supabase = create_client(url_supabase, key)
+
+    if args.dry_run:
+        global upsert_db
+        upsert_db = lambda update_data, supabase, country: print(
+            f"[dry-run] would write {len(update_data)} rows to "
+            f"{'sgx_companies' if country == 'SG' else 'klse_companies'}:\n{update_data.to_string()}"
+        )
 
     country_data = fetch_existing_symbol(args.country,supabase)
 
