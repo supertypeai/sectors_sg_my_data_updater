@@ -747,7 +747,8 @@ def cact_records(client, spec_map, wanted, counter_currency=None,
                 # (B73 2020: 04/05, 24/06, 01/07 under one ref), so only the
                 # last broadcast counts and the dates stay out of its key.
                 scrip = sub == SCRIP_SUB
-                stamp = ann.get("broadcast_date_time") or 0 if scrip else ann["submission_date"]
+                stamp = (sub, (ann.get("broadcast_date_time") or 0) if scrip
+                         else ann["submission_date"])
                 for code in codes:
                     key = (kind, code, ref,
                            None if scrip else fields.get("Ex Date"),
