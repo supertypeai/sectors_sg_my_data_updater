@@ -96,6 +96,12 @@ FTSE_ST = [
 
 CODES = list(PURE_SGX)
 
+# The iEdge Next 50 closes for session D are published on the next afternoon (SGX
+# indices API: 12-03 was absent at 07:12 UTC on 12-04 and present at 19:19 UTC), so
+# they trail .STI by one session. Any more than that is a missed publication.
+REFERENCE = ".STI"
+ALLOWED_LAG = {"SGN50N": 1, "SGN50LN": 1}
+
 # Retired series: the API still lists them and answers 200, so ingesting them would
 # write a permanent gap. Kept here to document the exclusion, and so reviving one is
 # a single-line move into CODES.
@@ -284,6 +290,20 @@ def collect(period: str, codes: list[str], since: str | None = None) -> tuple[li
     return records, skipped
 
 
+def sessions_behind(records: list[dict], codes: list[str]) -> dict[str, int]:
+    """{index_code: reference sessions after its last row} for every tracked code past
+    its allowed lag; a code with no rows at all is a full window behind. Empty when
+    the reference itself was not collected."""
+    reference = index_code(REFERENCE)
+    sessions = sorted({r["date"] for r in records if r["index_code"] == reference})
+    last = {}
+    for r in records:
+        last[r["index_code"]] = max(last.get(r["index_code"], ""), r["date"])
+    behind = {code: sum(s > last.get(code, "") for s in sessions)
+              for code in map(index_code, codes) if code != reference}
+    return {code: n for code, n in behind.items() if n > ALLOWED_LAG.get(code, 0)}
+
+
 def upsert_records(records: list[dict], client: Client) -> int:
     total = len(records)
     for i in range(0, total, BATCH_SIZE):
@@ -328,6 +348,10 @@ def main() -> int:
         logger.error("Nothing collected — refusing to finish successfully.")
         return 1
 
+    behind = sessions_behind(records, codes)
+    for code, n in behind.items():
+        logger.error(f"{code} is {n} {REFERENCE} session(s) behind (allowed {ALLOWED_LAG.get(code, 0)})")
+
     if args.csv:
         import csv
         with open(args.csv, "w", newline="", encoding="utf-8") as handle:
@@ -353,7 +377,8 @@ def main() -> int:
 
     written = upsert_records(records, create_supabase())
     logger.info(f"=== Done. {written} rows upserted into '{TABLE}' ===")
-    return 0
+    # After the write, so what did arrive is kept; the exit code is what alerts.
+    return 1 if behind else 0
 
 
 if __name__ == "__main__":
