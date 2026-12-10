@@ -1,10 +1,12 @@
 import importlib.util
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 # Loaded by path: sgx_scrape/ has its own symbol_utils module.
+sys.path.append(str(Path(__file__).resolve().parents[1]))
 _spec = importlib.util.spec_from_file_location(
     "root_symbol_utils", Path(__file__).resolve().parents[1] / "symbol_utils.py")
 _utils = importlib.util.module_from_spec(_spec)
