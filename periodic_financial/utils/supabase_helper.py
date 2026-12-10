@@ -1,4 +1,5 @@
 from supabase import Client, create_client
+from sgx_counters import mirror_rows
 
 from ..config.settings import SUPABASE_URL, SUPABASE_KEY
 
@@ -83,9 +84,15 @@ def is_stored(symbol: str, date: str) -> bool:
 
 
 def upsert_row(row: dict) -> None:
+    # A secondary counter is stored with its primary's statements
+    rows = mirror_rows([row])
     get_supabase_client().table(PERIODIC_TABLE).upsert(
-        row, on_conflict=PERIODIC_CONFLICT_KEY
+        rows, on_conflict=PERIODIC_CONFLICT_KEY
     ).execute()
-    LOGGER.info(
-        "[Upsert][%s %s] written to %s", row["symbol"], row["date"], PERIODIC_TABLE
-    )
+    for written in rows:
+        LOGGER.info(
+            "[Upsert][%s %s] written to %s",
+            written["symbol"],
+            written["date"],
+            PERIODIC_TABLE,
+        )
