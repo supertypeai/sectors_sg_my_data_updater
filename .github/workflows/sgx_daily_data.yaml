@@ -1,11 +1,21 @@
 name: Update SGX Daily Data
 
 on:
-  # Triggers the workflow to run on a schedule.
-  schedule:
-    - cron: "0 18 * * *"
-
+  # Trigger lives in cron-job.org (workflow_dispatch via the GitHub REST API), same setup as
+  # sectors_idx_daily_data. GH's own cron drifted a median of 4h here (max 21h) and dropped
+  # 9 of ~101 days, so the prices the report needs often did not exist when it refreshed.
+  #   primary  17:30 UTC = 01:30 SGT next day (the just-closed session is then < today_sgt)
+  #   recheck  20:00 UTC = 04:00 SGT (repeat is idempotent: the scraper reloads the latest
+  #            completed session)
+  # Both jobs are configured in cron-job.org, not in this repo.
+  # No inputs on purpose: the dispatch body is just {"ref":"main"}.
   workflow_dispatch:
+
+# Two dispatches for the same day (primary + recheck, or a manual run) queue instead of racing.
+# pg_cron job 28 is a separate system and is not serialised by this group.
+concurrency:
+  group: sgx-daily
+  cancel-in-progress: false
 
 jobs:
   # A single job in this workflow, you can name it anything descriptive.
