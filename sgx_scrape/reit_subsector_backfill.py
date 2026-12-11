@@ -4,14 +4,14 @@ sub-sector taxonomy defined in utils.constant.SG_REIT_OVERRIDES.
 The daily scraper only classifies rows at insert time, so editing the mapping
 alone leaves existing rows untouched. Run this once after the mapping change:
 
-    python reit_subsector_backfill.py --dryrun
-    python reit_subsector_backfill.py
+    python -m sgx_scrape.reit_subsector_backfill --dryrun
+    python -m sgx_scrape.reit_subsector_backfill
 """
 
-from new_sector_scraper_sgx import chunked_list, init_supabase
-from symbol_utils import bare_symbol, stored_symbols
+from .new_sector_scraper_sgx import chunked_list, init_supabase
+from .symbol_utils import bare_symbol, stored_symbols
 
-from utils.constant import *
+from .utils.constant import *
 
 # SG_REIT_OVERRIDES is keyed by bare code; sgx_companies stores the suffixed
 # form, so queries and updates are re-suffixed at the DB boundary.

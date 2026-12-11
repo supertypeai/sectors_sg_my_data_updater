@@ -1,8 +1,9 @@
 from dotenv import load_dotenv
 from supabase import create_client, Client
 
-from utils.constant import *
-from symbol_utils import bare_symbol, with_suffix, stored_symbols
+from .utils.constant import *
+from .symbol_utils import bare_symbol, with_suffix, stored_symbols
+from . import sector_web_fallback
 
 # sgx_companies stores symbols with the exchange suffix ("D05.SI") while the SGX
 # APIs return the bare code. All the diffing below is done in bare space, so DB
@@ -11,6 +12,7 @@ from symbol_utils import bare_symbol, with_suffix, stored_symbols
 
 
 import os
+import re
 import sys
 import json
 import requests
@@ -45,7 +47,7 @@ SECTOR_MAPPING = {
     "Retailers": "Consumer Cyclicals",
     "Cyclical Consumer Services": "Consumer Cyclicals",
     "Retail Trade": "Consumer Cyclicals",
-    "Personal & Household Products & Services": "Consumer Defensive",
+    "Personal & Household Products & Services": "Consumer Non-Cyclicals",
     "Holding Companies": "Financial Services",
     "Energy Minerals": "Energy",
     "Real Estate": "Properties & Real Estate"
@@ -65,11 +67,21 @@ stats = {
     'skipped_exempt_deactivate': 0,
     'skipped_exempt_inactive': 0,
     'flagged_unresolved': 0,
+    'to_re_enrich': 0,
+    're_enriched': 0,
+    'resolved_by_tavily': 0,
+    'still_unknown': 0,
     'suspended': 0,
     'unsuspended': 0
 }
 
 global_errors =[]
+
+# Active DB rows with a real sector, keyed by normalised company name. Filled by
+# fetch_db_state; lets the web fallback reuse an existing classification when the
+# company it finds is already listed under another counter (e.g. IYM "LHT 1" is
+# a second counter of LHT Holdings, BEI).
+known_by_name = {}
 
 # ==========================================
 # HELPER FUNCTIONS
@@ -79,17 +91,22 @@ def reclassify_to_enum(symbol: str, sector: str, sub_sector: str) -> tuple[str, 
     if symbol in SG_REIT_OVERRIDES:
         return "REIT", SG_REIT_OVERRIDES[symbol]
 
-    if sub_sector == "Unknown" or sector == "Unknown":
-        return sector, sub_sector
-
     normalised_sector = SECTOR_REMAP.get(sector, sector)
+
+    # A known sector with an Unknown sub-sector still gets the sector rename
+    if sub_sector == "Unknown" or sector == "Unknown":
+        return normalised_sector, sub_sector
+
     composite_key = (normalised_sector, sub_sector)
 
     if composite_key in VALID_PAIRS:
         return normalised_sector, sub_sector
-    
-    if composite_key in SECONDARY_PAIR_MAP:
-        return SECONDARY_PAIR_MAP[composite_key]
+
+    # Raw sector first: some keys depend on SGX's own sector name, which
+    # SECTOR_REMAP would otherwise fold away (Consumer Defensive food subs)
+    for key in ((sector, sub_sector), composite_key):
+        if key in SECONDARY_PAIR_MAP:
+            return SECONDARY_PAIR_MAP[key]
     
     if sub_sector in DIRECT_SUBSECTOR_MAP:
         return DIRECT_SUBSECTOR_MAP[sub_sector]
@@ -155,23 +172,31 @@ def fetch_db_state(supabase: Client) -> tuple:
     all_symbols = set()
     active_symbols = set()
     suspended_db_symbols = set()
+    # Active rows still missing a sector or sub-sector, keyed by bare symbol.
+    # They are re-fetched every run until SGX (or the web fallback) has an answer.
+    unknown_active = {}
+    known_by_name.clear()
     page_size = 1000
     offset = 0
 
     try:
         while True:
-            response = supabase.table("sgx_companies").select("symbol, is_active, is_suspended").range(offset, offset + page_size - 1).execute()
+            response = supabase.table("sgx_companies").select("symbol, name, sector, sub_sector, is_active, is_suspended").range(offset, offset + page_size - 1).execute()
             data = response.data
             if not data:
                 break
 
-            for r in data:
-                symbol = bare_symbol(r['symbol'])
+            for row in data:
+                symbol = bare_symbol(row['symbol'])
                 all_symbols.add(symbol)
-                if r['is_active']:
+                if row['is_active']:
                     active_symbols.add(symbol)
+                    if is_unknown(row.get('sector')) or is_unknown(row.get('sub_sector')):
+                        unknown_active[symbol] = row
+                    elif row.get('name'):
+                        known_by_name.setdefault(normalize_company_name(row['name']), row)
 
-                if r.get('is_suspended'):
+                if row.get('is_suspended'):
                     suspended_db_symbols.add(symbol)
 
             if len(data) < page_size:
@@ -180,16 +205,25 @@ def fetch_db_state(supabase: Client) -> tuple:
 
         stats['db_total_records'] = len(all_symbols)
         stats['db_active_records'] = len(active_symbols)
-        print(f"       -> Retrieved {stats['db_total_records']} total DB symbols ({stats['db_active_records']} active).")
+        print(f"       -> Retrieved {stats['db_total_records']} total DB symbols ({stats['db_active_records']} active, {len(unknown_active)} active with Unknown sector).")
     except Exception as e:
         global_errors.append(f"DB Fetch Error: {str(e)}\n{traceback.format_exc()}")
 
-    return all_symbols, active_symbols, suspended_db_symbols
+    return all_symbols, active_symbols, suspended_db_symbols, unknown_active
 
-def fetch_sgx_state() -> tuple[set, set]:
+def is_unknown(value) -> bool:
+    return not value or value == "Unknown"
+
+def normalize_company_name(name: str) -> str:
+    """'LHT Holdings Limited' and 'LHT Holdings Ltd.' compare equal."""
+    words = re.sub(r"[^a-z0-9 ]", " ", name.lower()).split()
+    return " ".join("ltd" if word == "limited" else word for word in words)
+
+def fetch_sgx_state() -> tuple[set, set, dict]:
     print("[STEP] Fetch SGX State (API 1): Grab all currently active/suspended stock codes from SGX.")
     active_sgx_symbols = set()
     suspended_symbols = set()
+    short_names = {}  # SGX's short name per code, only used as a search hint for the web fallback
 
     try:
         resp = requests.get(STOCKS_API_URL, headers=HEADERS, timeout=15)
@@ -206,6 +240,8 @@ def fetch_sgx_state() -> tuple[set, set]:
             if sec_type in valid_types:
                 if symbol:
                     active_sgx_symbols.add(symbol)
+                    if item.get('n'):
+                        short_names[symbol] = item['n'].strip()
 
                     if item.get('i', '').strip().upper() == 'SUSP':
                         suspended_symbols.add(symbol)
@@ -215,14 +251,14 @@ def fetch_sgx_state() -> tuple[set, set]:
     
     except Exception as e:
         global_errors.append(f"SGX API 1 Error: {str(e)}\n{traceback.format_exc()}")
-        
-    return active_sgx_symbols, suspended_symbols
 
-def fetch_enrichment_data(symbols_to_insert: set) -> list:
+    return active_sgx_symbols, suspended_symbols, short_names
+
+def fetch_enrichment_data(symbols_to_insert: set, short_names: dict | None = None) -> list:
     if not symbols_to_insert:
         return []
 
-    print(f"[STEP] Fetch Details (API 2 & 3): Fetching Screener and Snapshot data for {len(symbols_to_insert)} new companies with coalesce logic.")
+    print(f"[STEP] Fetch Details (API 2 & 3): Fetching Screener and Snapshot data for {len(symbols_to_insert)} companies with coalesce logic.")
     insert_payloads = {}
     
     # 1. Fetch from API 2 (Screener)
@@ -296,7 +332,53 @@ def fetch_enrichment_data(symbols_to_insert: set) -> list:
             payload['sub_sector'] = final_sub_sector
             payload['currency'] = final_currency
 
+    apply_web_fallback(insert_payloads, short_names or {})
+
     return list(insert_payloads.values())
+
+def apply_web_fallback(payloads: dict, short_names: dict) -> None:
+    """Fill sector/sub-sector from Tavily + LLM for symbols SGX left Unknown."""
+    missing = [
+        code for code, payload in payloads.items()
+        if is_unknown(payload['sector']) or is_unknown(payload['sub_sector'])
+    ]
+    
+    if not missing:
+        return
+
+    if not sector_web_fallback.is_configured():
+        print(f"  [WARN] TAVILY_API_KEY / OPENROUTER_API_KEY not set, skipping web fallback for {len(missing)} symbols.")
+        return
+
+    print(f"[STEP] Web fallback (Tavily + LLM) for {len(missing)} symbols SGX left Unknown: {sorted(missing)}")
+    for code in sorted(missing):
+        payload = payloads[code]
+        # Prefer the full name SGX gave us; otherwise the securities-list short name
+        hint = payload['name'] if payload['name'] and payload['name'] != code else short_names.get(code)
+        try:
+            found, note, matched = sector_web_fallback.classify(code, hint)
+        except Exception as error:
+            print(f"  [WARN] web fallback failed for {code}: {error}")
+            continue
+
+        # Same company already in the table under another symbol: reuse its
+        # classification, whatever pair the LLM picked (or failed to pick)
+        sibling = known_by_name.get(normalize_company_name(matched or ''))
+        if sibling and bare_symbol(sibling['symbol']) != code:
+            print(f"  {code}: same company as {sibling['symbol']} ({sibling['name']}), using its {sibling['sector']} / {sibling['sub_sector']}")
+            payload['sector'] = sibling['sector']
+            payload['sub_sector'] = sibling['sub_sector']
+        elif found:
+            print(f"  {code}: {found['sector']} / {found['sub_sector']} from {found['source_url']} ({note})")
+            payload['sector'] = found['sector']
+            payload['sub_sector'] = found['sub_sector']
+        else:
+            print(f"  {code}: not resolved ({note})")
+            continue
+
+        if payload['name'] == code and matched:
+            payload['name'] = matched
+        stats['resolved_by_tavily'] += 1
 
 def main():
     dry_run = "--dryrun" in sys.argv
@@ -310,8 +392,8 @@ def main():
         supabase = init_supabase()
         
         # 1 & 2. Get State
-        db_all, db_active, suspended_db_symbols = fetch_db_state(supabase)
-        sgx_active, suspended_symbols = fetch_sgx_state()
+        db_all, db_active, suspended_db_symbols, db_unknown = fetch_db_state(supabase)
+        sgx_active, suspended_symbols, short_names = fetch_sgx_state()
         
         # Stop immediately if critical API errors happen to prevent wiping DB
         if global_errors:
@@ -347,20 +429,51 @@ def main():
         stats['to_deactivate'] = len(to_deactivate)
         stats['to_reactivate'] = len(to_reactivate)
 
+        # Rows saved as "Unknown" are retried every run (they would otherwise never
+        # be fetched again, since only symbols missing from the DB are enriched).
+        to_retry = (set(db_unknown) & sgx_active) - to_insert
+
         print("\n[STEP] Compare (The Diff):")
         print(f"  To Insert (IPO): {len(to_insert)} symbols in SGX, but NOT in DB.")
         print(f"  To Deactivate (Delisted): {len(to_deactivate)} symbols active in DB, but NOT in SGX.")
-        print(f"  To Reactivate: {len(to_reactivate)} symbols marked inactive in DB, but showing as active in SGX.\n")
+        print(f"  To Reactivate: {len(to_reactivate)} symbols marked inactive in DB, but showing as active in SGX.")
+        print(f"  To Retry (Unknown): {len(to_retry)} active symbols still Unknown in DB: {sorted(to_retry)}\n")
 
-        # 4. Fetch details for NEW companies only
+        # 4. Fetch details for new companies and for rows still Unknown
         new_payloads =[]
-        if to_insert:
-            new_payloads = fetch_enrichment_data(to_insert)
-            new_payloads = apply_enum_classification(new_payloads)
-            
-            for payload in new_payloads:
-                # suspended_symbols are bare codes from the SGX API; payload symbol is suffixed
-                payload['is_suspended'] = bare_symbol(payload['symbol']) in suspended_symbols
+        re_enrich = []  # (stored symbol, update dict)
+        if to_insert or to_retry:
+            enriched = fetch_enrichment_data(to_insert | to_retry, short_names)
+            enriched = apply_enum_classification(enriched)
+
+            for payload in enriched:
+                code = bare_symbol(payload['symbol'])
+                if code in to_insert:
+                    # suspended_symbols are bare codes from the SGX API; payload symbol is suffixed
+                    payload['is_suspended'] = code in suspended_symbols
+                    new_payloads.append(payload)
+                    if is_unknown(payload['sector']) or is_unknown(payload['sub_sector']):
+                        stats['still_unknown'] += 1
+                        print(f"  [FLAG] still Unknown after SGX + Tavily (new): {payload['symbol']}")
+                    continue
+
+                # Retry: write only values that actually came back, never the defaults
+                row = db_unknown[code]
+                update = {}
+                if not is_unknown(payload['sector']) and not is_unknown(payload['sub_sector']):
+                    update['sector'] = payload['sector']
+                    update['sub_sector'] = payload['sub_sector']
+                if payload['name'] and payload['name'] != code and row.get('name') in (None, '', code):
+                    update['name'] = payload['name']
+
+                if update:
+                    # row['symbol'] is exactly as stored, so the update matches it
+                    re_enrich.append((row['symbol'], update))
+                if 'sector' not in update:
+                    stats['still_unknown'] += 1
+                    print(f"  [FLAG] still Unknown after SGX + Tavily (retry): {payload['symbol']}")
+
+        stats['to_re_enrich'] = len(re_enrich)
 
         # =========================================================================
         # PREVIEW / SNIPPET OF UPCOMING CHANGES
@@ -374,6 +487,15 @@ def main():
             print(json.dumps(new_payloads, indent=2))
         else:
             print("\n---> TO INSERT: None")
+
+        if re_enrich:
+            print(f"\n---> TO RE-ENRICH ({len(re_enrich)} previously Unknown rows):")
+            for symbol, update in re_enrich:
+                row = db_unknown[bare_symbol(symbol)]
+                before = {field: row.get(field) for field in update}
+                print(f"     {symbol}: {before} -> {update}")
+        else:
+            print("\n---> TO RE-ENRICH: None")
 
         if to_deactivate:
             print(f"\n---> TO DEACTIVATE ({len(to_deactivate)} symbols):")
@@ -409,6 +531,7 @@ def main():
             stats['deactivated'] = len(to_deactivate)
             stats['reactivated'] = len(to_reactivate)
             stats['inserted'] = len(new_payloads)
+            stats['re_enriched'] = len(re_enrich)
             stats['suspended'] = len(to_suspend)
             stats['unsuspended'] = len(to_unsuspend)
 
@@ -439,6 +562,14 @@ def main():
                         stats['inserted'] += len(chunk)
                     except Exception as e:
                         global_errors.append(f"Insert DB Error: {str(e)}")
+
+            # Re-enrich rows that were Unknown (one row each, values differ per symbol)
+            for symbol, update in re_enrich:
+                try:
+                    supabase.table("sgx_companies").update(update).eq("symbol", symbol).execute()
+                    stats['re_enriched'] += 1
+                except Exception as error:
+                    global_errors.append(f"Re-enrich DB Error ({symbol}): {str(error)}")
 
             # Update is_suspended that flipped
             if to_suspend:

@@ -37,7 +37,7 @@ SECTORS = {
     # SGX classification
     "Consumer Cyclicals": "Consumer Cyclicals",
     "Cyclicals Consumer": "Consumer Cyclicals",
-    "Consumer Non-Cyclicals": "Consumer Defensive",
+    "Consumer Non-Cyclicals": "Consumer Non-Cyclicals",
     "Energy/Oil & Gas": "Energy",
     "Financial Services": "Financial Services",
     "Health care": "Healthcare",
@@ -52,7 +52,7 @@ SECTORS = {
     "Telecommunications": "Communication Services",
     # GICS, 2018 to Aug 2019
     "Consumer Discretionary": "Consumer Cyclicals",
-    "Consumer Staples": "Consumer Defensive",
+    "Consumer Staples": "Consumer Non-Cyclicals",
     "Energy": "Energy",
     "Financials": "Financial Services",
     "Health Care": "Healthcare",

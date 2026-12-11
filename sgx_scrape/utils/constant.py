@@ -18,9 +18,11 @@ VALID_PAIRS = frozenset(
         ("Consumer Cyclicals", "Apparel & Accessories"),
         # ("Consumer Cyclicals", "Media & Entertainment"),
         ("Consumer Cyclicals", "Personal Services"),
-        ("Consumer Defensive", "Food & Beverage Production"),
-        ("Consumer Defensive", "Food Distribution"),
-        ("Consumer Defensive", "Education & Training Services"),
+        # One sector for staples, named as on IDX/KLSE. SGX's API calls it
+        # "Consumer Defensive", which SECTOR_REMAP folds in here.
+        ("Consumer Non-Cyclicals", "Food & Beverage Production"),
+        ("Consumer Non-Cyclicals", "Food Distribution"),
+        ("Consumer Non-Cyclicals", "Education & Training Services"),
         ("Consumer Non-Cyclicals", "Food & Beverage Retail & Production"),
         ("Energy", "Oil & Gas Operations & Services"),
         ("Energy", "Oil, Gas & Coal"),
@@ -133,6 +135,7 @@ SG_REIT_OVERRIDES = {
 SECTOR_REMAP = {
     "Financials": "Financial Services",
     "Transportation & Logistic": "Transportation & Logistics",
+    "Consumer Defensive": "Consumer Non-Cyclicals",
 }
 
 
@@ -149,9 +152,9 @@ DIRECT_SUBSECTOR_MAP = {
     "Pharmaceutical Retailers": ("Healthcare", "Healthcare Facilities & Services"),
     "Internet Retail": ("Consumer Cyclicals", "Retail"),
     "Leisure": ("Consumer Cyclicals", "Hotels, Resorts & Leisure"),
-    "Education & Training Services": ("Consumer Defensive", "Education & Training Services"),
+    "Education & Training Services": ("Consumer Non-Cyclicals", "Education & Training Services"),
     "Medical Devices": ("Healthcare", "Medical Devices & Supplies"),
-    "Confectioners": ("Consumer Defensive", "Food & Beverage Production"),
+    "Confectioners": ("Consumer Non-Cyclicals", "Food & Beverage Production"),
     "Auto & Truck Dealerships": ("Consumer Cyclicals", "Automotive"),
     "Industrial Machinery & Equipment": ("Industrials", "Industrial Machinery & Parts"),
     "Paper & Paper Products": ("Basic Materials", "Paper & Forest Products"),
@@ -212,7 +215,7 @@ DIRECT_SUBSECTOR_MAP = {
     "Oil & Gas Refining & Marketing": ("Energy", "Oil & Gas Operations & Services"),
     "REIT - Specialty": ("REIT", "REIT - Diversified"),
     "REIT - Hotel & Motel": ("REIT", "REIT - Hospitality"),
-    "Packaged Foods": ("Consumer Defensive", "Food & Beverage Production"),
+    "Packaged Foods": ("Consumer Non-Cyclicals", "Food & Beverage Production"),
     "REIT - Healthcare Facilities": ("REIT", "REIT - Healthcare"),
     "Utilities - Renewable": ("Utilities", "Utilities - Renewable"),
     "Pharmaceuticals & Health Care Research": ("Healthcare", "Pharmaceuticals & Research"),
@@ -223,7 +226,7 @@ DIRECT_SUBSECTOR_MAP = {
     "Technology Hardware & Equipment": ("Technology", "Hardware & Electronics"),
     "Mortgage Finance": ("Financial Services", "Banks & Credit Services"),
     "Shell Companies": ("Financial Services", "Financial Data & Shell Companies"),
-    "Farm Products": ("Consumer Defensive", "Food & Beverage Production"),
+    "Farm Products": ("Consumer Non-Cyclicals", "Food & Beverage Production"),
     "Communication Equipment": ("Technology", "Communication & Instruments"),
     "Oil & Gas Equipment & Services": ("Energy", "Oil & Gas Operations & Services"),
     "Aerospace & Defense": ("Industrials", "Aerospace & Defense"),
@@ -232,15 +235,15 @@ DIRECT_SUBSECTOR_MAP = {
     "Industrial Distribution": ("Industrials", "Industrial Distribution"),
     "Aluminum": ("Basic Materials", "Metals & Mining"),
     "Information Technology Services": ("Technology", "Software & IT Services"),
-    "Beverages - Non-Alcoholic": ("Consumer Defensive", "Food & Beverage Production"),
+    "Beverages - Non-Alcoholic": ("Consumer Non-Cyclicals", "Food & Beverage Production"),
     "Consulting Services": ("Industrials", "Business & Employment Services"),
     "Rental & Leasing Services": ("Industrials", "Rental, Leasing & Security Services"),
     "Semiconductor Equipment & Materials": ("Technology", "Semiconductors & Equipment"),
     "Healthcare Equipment & Providers": ("Healthcare", "Healthcare Facilities & Services"),
     "Semiconductors": ("Technology", "Semiconductors & Equipment"),
     "Apparel & Accessories Retailers": ("Consumer Cyclicals", "Apparel & Accessories"),
-    "Marine Fishing & Aquaculture": ("Consumer Defensive", "Food & Beverage Production"),
-    "Seafood Sourcing & Distribution": ("Consumer Defensive", "Food Distribution"),
+    "Marine Fishing & Aquaculture": ("Consumer Non-Cyclicals", "Food & Beverage Production"),
+    "Seafood Sourcing & Distribution": ("Consumer Non-Cyclicals", "Food Distribution"),
     "Hospitality REITs (Hotels)": ("REIT", "REIT - Hospitality"),
     "Communications & Networking Infrastructure": ("Technology", "Communication & Instruments"),
     "Shipbuilding & Marine Engineering": ("Industrials", "Industrial Machinery & Parts"),
@@ -294,13 +297,14 @@ SECONDARY_PAIR_MAP = {
     # Infrastructure Operations (only Infrastructures sub that fits).
     ("Infrastructures", "Infrastructure Operations"): ("Infrastructures", "Heavy Construction & Transport Infrastructure"),
  
-    # Food. Consumer Defensive vs Consumer Non-Cyclicals.
-    ("Consumer Defensive", "Food & Beverage"): ("Consumer Defensive", "Food & Beverage Production"),
+    # Food. Both sectors land in Consumer Non-Cyclicals, but the raw SGX sector
+    # still picks the sub-sector, so these keys are matched before SECTOR_REMAP
+    # (see reclassify_to_enum). ("Consumer Non-Cyclicals", "Food Distribution")
+    # is a valid pair now and stays as is.
+    ("Consumer Defensive", "Food & Beverage"): ("Consumer Non-Cyclicals", "Food & Beverage Production"),
     ("Consumer Non-Cyclicals", "Food & Beverage"): ("Consumer Non-Cyclicals", "Food & Beverage Retail & Production"),
-    ("Consumer Non-Cyclicals", "Food Distribution"): ("Consumer Non-Cyclicals", "Food & Beverage Retail & Production"),
-    ("Consumer Defensive", "Food & Staples Retailing"): ("Consumer Defensive", "Food Distribution"),
+    ("Consumer Defensive", "Food & Staples Retailing"): ("Consumer Non-Cyclicals", "Food Distribution"),
     ("Consumer Non-Cyclicals", "Food & Staples Retailing"): ("Consumer Non-Cyclicals", "Food & Beverage Retail & Production"),
-    # ("Consumer Defensive", "Food Distribution") already valid.
  
     # Investment Holding Companies: Financial vs Industrials.
     ("Financial Services", "Investment Holding Companies"): ("Financial Services", "Asset Management & Investment"),

@@ -28,8 +28,10 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
-          python sgx_scrape/new_sector_scraper_sgx.py
+          python -m sgx_scrape.new_sector_scraper_sgx
 
       - name: execute klse scraper and upsert scripts
         env:

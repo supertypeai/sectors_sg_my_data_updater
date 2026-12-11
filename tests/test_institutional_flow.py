@@ -159,7 +159,7 @@ def test_2019_layout_gics_behind_spacer_column():
 
 def test_every_sgx_and_gics_sector_maps_to_one_of_ours():
     ours = {
-        "Basic Materials", "Communication Services", "Consumer Cyclicals", "Consumer Defensive",
+        "Basic Materials", "Communication Services", "Consumer Cyclicals", "Consumer Non-Cyclicals",
         "Energy", "Financial Services", "Healthcare", "Industrials", "Properties & Real Estate",
         "REIT", "Technology", "Utilities",
     }
