@@ -9,14 +9,14 @@ write boundary; bare_symbol() strips suffixes for Yahoo calls.
 import numpy as np
 import pandas as pd
 
+from sgx_counters import SECONDARY_COUNTERS as ALL_SECONDARY_COUNTERS
+
 EXCHANGE_SUFFIXES = (".SI", ".KL")
 
-# A second SGX counter of one trust -> the counter the pipeline reads the
-# trust-level data from. Only amounts already converted to SGD and ratios are
-# copied; prices, volume and price history stay per counter.
-SECONDARY_COUNTERS = {
-    "MENU.SI": "MXNU.SI",  # Elite UK REIT: SGD counter <- GBP counter
-}
+# The pairs whose Yahoo columns are mirrored. Only amounts already converted to
+# SGD and ratios are copied; prices, volume and price history stay per counter.
+# MENU is the only pair audited for the Yahoo columns so far.
+SECONDARY_COUNTERS = {s: ALL_SECONDARY_COUNTERS[s] for s in ("MENU.SI",)}
 
 
 def is_valid_number(x) -> bool:

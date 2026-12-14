@@ -53,6 +53,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from collections import Counter, defaultdict
@@ -62,6 +63,9 @@ import requests
 from curl_cffi import requests as cffi_requests
 from dotenv import load_dotenv
 from supabase import create_client
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from sgx_counters import active_code, mirror_rows, secondaries_of  # noqa: E402
 
 load_dotenv()
 
@@ -714,8 +718,8 @@ def cact_records(client, spec_map, wanted, counter_currency=None,
         for ann in listing:
             if ann.get("title", "").startswith("Withdrawal"):
                 continue
-            codes = [i.get("stock_code") for i in (ann.get("issuers") or [])
-                     if i.get("stock_code") in keep]
+            codes = [code for i in (ann.get("issuers") or [])
+                     if (code := active_code(i.get("stock_code"))) in keep]
             if codes:
                 work.append((ann, codes))
         _log.info("%s: %d relevant filings (of %d listed)", sub, len(work), len(listing))
@@ -1215,7 +1219,7 @@ def main():
         if not args.no_cact06:
             specs.update(CACT06_SPEC)
         listing = {sub: client.list(sub, start=window_start) for sub in specs}
-        touched = {i.get("stock_code") for sub in listing for ann in listing[sub]
+        touched = {active_code(i.get("stock_code")) for sub in listing for ann in listing[sub]
                    for i in (ann.get("issuers") or []) if i.get("stock_code")}
         narrowed = [sym for sym in symbols if sym.replace(".SI", "") in touched]
         _log.info("window %d d: %d filings, %d symbols touched (of %d requested)",
@@ -1226,6 +1230,8 @@ def main():
             _log.info("nothing announced in the window; nothing to do")
             return
 
+    # A secondary counter takes its primary's dividends (mirror_rows below)
+    symbols += [s for s in secondaries_of(symbols) if s not in symbols]
     sessions = session_dates(symbols)
 
     # corporateactions: one request per symbol, no auth, full dated history.
@@ -1332,6 +1338,7 @@ def main():
                                                    key=lambda r: (r["symbol"], r["ex_date"]))
         records["sgx_stock_split"] = cact.get("sgx_stock_split", [])
 
+    records["sgx_dividend"] = mirror_rows(records["sgx_dividend"])
     records = attach_cum_dates(records, sessions)
 
     for table, rows in records.items():
