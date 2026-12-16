@@ -83,6 +83,10 @@ CACT_SPECS = {
     "CACT18": "rights",  # Rights
 }
 SCRIP_SUB = "CACT19"  # scrip election / DRP: same cash-rate fields as CACT06
+
+# Counted across the run so a sticky ban shows up as a number, not a thinner table.
+DETAIL_STATS = {"attempted": 0, "failed": 0}
+DETAIL_FAIL_RATIO = 0.10
 # A dividend paid with a scrip option is filed under CACT19, and corporateactions
 # only has a "N Cash Options" stub for it, so REIT/trust distributions (B73, O10,
 # P40U, ...) never reach CACT06. CACT19 is a fallback for ex-dates neither
@@ -729,12 +733,23 @@ def cact_records(client, spec_map, wanted, counter_currency=None,
             ann, codes = item
             # A failed detail page drops that dividend component, which silently
             # changes the total (M44U 2026-11-04 became 0.00611 instead of
-            # 0.00414 when one page 403'd). So this raises rather than skipping:
-            # an incomplete table must never look like a complete one.
-            return ann, codes, client.detail(ann["url"])
+            # 0.00414 when one page 403'd). Skipping quietly would let an
+            # incomplete table look complete, so every loss is counted and the
+            # caller fails the run when too many are missing - but one banned
+            # page must not throw away the thousands that did arrive.
+            try:
+                return ann, codes, client.detail(ann["url"]), None
+            except Exception as exc:
+                return ann, codes, None, exc
 
+        DETAIL_STATS["attempted"] += len(work)
         with ThreadPoolExecutor(max_workers=detail_workers) as pool:
-            for ann, codes, fields in pool.map(fetch, work):
+            for ann, codes, fields, error in pool.map(fetch, work):
+                if error is not None:
+                    DETAIL_STATS["failed"] += 1
+                    _log.warning("%s: detail failed, filing skipped: %s (%s)",
+                                 sub, (ann.get("title") or "?")[:60], error)
+                    continue
                 if not fields:
                     continue
                 ref = fields.get("Corporate Action Reference")
@@ -1066,6 +1081,131 @@ def merge_dividend_sources(corp_rows, cact_rows, complete_cact_dates=False):
     return merged
 
 
+DUPLICATE_WINDOW_DAYS = 5
+# A postponed ex-date keeps the amount: every 2020 COVID move in the table is
+# 8-88 days. The window scales with the symbol's own spacing so a quarterly
+# payer's next quarter (>=90 days) is never swallowed.
+POSTPONED_FRACTION = 0.75
+POSTPONED_CAP_DAYS = 90
+AMOUNT_TOLERANCE = 0.01
+
+
+def stored_dividends(symbols):
+    """{(symbol, date): {"dividend": float, "source": str}} already in the table."""
+    headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
+    out = {}
+    symbols = sorted(set(symbols))
+    for i in range(0, len(symbols), 50):
+        chunk = symbols[i:i + 50]
+        resp = requests.get(f"{SUPABASE_URL.rstrip('/')}/rest/v1/sgx_dividend",
+                            headers=headers,
+                            params={"select": "symbol,date,dividend,source",
+                                    "symbol": f"in.({','.join(chunk)})",
+                                    "limit": "5000"},
+                            timeout=90)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"reading stored dividends failed ({resp.status_code}): "
+                               f"{resp.text[:200]}")
+        for r in resp.json() or []:
+            out[(r["symbol"], r["date"])] = {"dividend": float(r["dividend"] or 0),
+                                             "source": r.get("source")}
+    return out
+
+
+def drop_already_covered(rows, stored, reference_rows=None):
+    """Drop computed dividends the table already carries.
+
+    Same (symbol, date) with a stored CACT total: never overwrite it with a
+    corporateactions component (O5RU 2020-05-19 0.02 vs 0.00087). A CA reference
+    with several ex-dates (SGX re-filings share one reference and one submission
+    date): if any of its dates is stored, the payout is stored. Otherwise a
+    same-symbol row a few days away, or the same amount within the symbol's own
+    spacing, means the payout is already there under a drifted date.
+    """
+    by_symbol = defaultdict(list)
+    for (symbol, date), rec in stored.items():
+        by_symbol[symbol].append((datetime.date.fromisoformat(date), rec))
+
+    def _postponed_window(symbol):
+        days = sorted(d for d, _ in by_symbol.get(symbol, []))
+        gaps = sorted(g for g in ((b - a).days for a, b in zip(days, days[1:])) if g > 10)
+        if not gaps:
+            return 30          # one stored row: no spacing to scale from
+        return max(DUPLICATE_WINDOW_DAYS, min(POSTPONED_CAP_DAYS,
+                                    int(gaps[len(gaps) // 2] * POSTPONED_FRACTION)))
+
+    postponed_window = {}
+
+
+    # Coverage is judged on the full CACT06 set, not on the merged rows: the
+    # merged set has already dropped the date the two feeds agree on (fills-only
+    # keeps corporateactions verbatim), and that date is exactly the evidence
+    # that the reference is stored (U77 SG220227DVCAW9L3: 2022-05-06 matched the
+    # stored row, so 2022-05-18 has to go with it).
+    ref_dates = defaultdict(list)
+    for r in (reference_rows if reference_rows is not None else rows):
+        if r.get("reference"):
+            ref_dates[(r["symbol"], r["reference"])].append(
+                datetime.date.fromisoformat(r["date"]))
+
+    covered_refs = {
+        key for key, dates in ref_dates.items()
+        if any(abs((d - sdate).days) <= DUPLICATE_WINDOW_DAYS
+               for d in dates for sdate, _ in by_symbol.get(key[0], []))
+    }
+
+    kept, downgrades, covered, neighbours = [], 0, 0, 0
+    for r in rows:
+        key = (r["symbol"], r["date"])
+        rec = stored.get(key)
+        if rec is not None:
+            # Never rewrite a stored amount from the other feed: the two sources
+            # convert to SGD at different times, so every run would otherwise
+            # nudge history by ~0.5% (EH5.SI 0.01692 -> 0.01684 x 23 rows, O6Z.SI
+            # 4.13105 -> 4.156625 x 14, 37 rows in the last full run). The value
+            # already in the table wins; only rows the table lacks are added.
+            if abs(rec["dividend"] - float(r["dividend"])) > 1e-9:
+                downgrades += 1
+                continue
+            kept.append(r)
+            continue
+        if r.get("reference") and (r["symbol"], r["reference"]) in covered_refs:
+            covered += 1
+            continue
+        day = datetime.date.fromisoformat(r["date"])
+        amount = float(r["dividend"])
+        clash = False
+        for sdate, rec in by_symbol.get(r["symbol"], []):
+            gap = abs((day - sdate).days)
+            # corporateactions stores the ex-date --1 day, so a stored row a few
+            # days away is the same payout whichever feed wrote it: keep the
+            # stored one (CACT06 has the true date and the real amount).
+            if gap <= DUPLICATE_WINDOW_DAYS:
+                clash = True
+                break
+            if rec["dividend"] and abs(rec["dividend"] - amount) <= AMOUNT_TOLERANCE * rec["dividend"]:
+                if r["symbol"] not in postponed_window:
+                    postponed_window[r["symbol"]] = _postponed_window(r["symbol"])
+                if gap <= postponed_window[r["symbol"]]:
+                    clash = True
+                    break
+        if clash:
+            neighbours += 1
+            continue
+        kept.append(r)
+
+    if downgrades:
+        _log.info("sgx_dividend: kept %d stored amount(s) unchanged instead of "
+                  "rewriting them", downgrades)
+    if covered:
+        _log.info("sgx_dividend: skipped %d row(s) whose corporate-action reference is "
+                  "already stored", covered)
+    if neighbours:
+        _log.info("sgx_dividend: skipped %d row(s) whose payout is already stored "
+                  "(same amount, within the symbol's own ex-date spacing)", neighbours)
+    return kept
+
+
 def merge_sources(primary, secondary, key):
     """
     `primary` wins on a key collision (it is the better-sourced row); the
@@ -1168,6 +1308,9 @@ def main():
                          "(one page per category instead of the full 2014+ history)")
     ap.add_argument("--write", action="store_true", help="upsert to Supabase")
     ap.add_argument("--yes", action="store_true", help="confirm the write")
+    ap.add_argument("--dividends-only", action="store_true",
+                    help="write sgx_dividend only; leave sgx_ca_bonus / sgx_right_issue / "
+                         "sgx_stock_split untouched (for a targeted dividend backfill)")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1263,17 +1406,7 @@ def main():
         _log.error("%d symbol(s) FAILED to fetch (not written): %s", len(failed), failed)
 
     records = defaultdict(list)
-    incomplete = set()
     for symbol, rows in raw.items():
-        usable = [r for r in rows if r.get("ibmCode") == ibm.get(symbol)] if ibm.get(symbol) else rows
-        cash = [r for r in usable
-                if r.get("anncType") in ("DIVIDEND", "ENTITLEMENT", "ENTITL.")]
-        priced = [r for r in cash if parse_cash(r.get("particulars"))]
-        # corporateactions is incomplete here: only a scrip-option stub, or no
-        # priced dividend at all. Those are the only symbols CACT06 can add to.
-        if not priced or any("Cash Options" in (r.get("particulars") or "") for r in cash):
-            incomplete.add(symbol.replace(".SI", ""))
-
         records["sgx_dividend"] += build_dividends(symbol, rows, rates)
         records["sgx_ca_bonus"] += build_bonus(symbol, rows)
         records["sgx_right_issue"] += build_rights(symbol, rows, rates)
@@ -1286,13 +1419,12 @@ def main():
         wanted = {s.replace(".SI", "") for s in symbols}
         counter_currency = dict(currency_by_symbol)
 
-        # CACT06 is only worth fetching for symbols where corporateactions is
-        # demonstrably incomplete: it has a scrip-option stub ("N Cash Options")
-        # or no priced dividend at all. Measured on the full universe: 199 of
-        # 620 symbols qualify, and for the other 421 CACT06 contributed zero
-        # new components (verified: 0 of 7 sampled rows were new). Split, bonus
-        # and rights come from CACT21/17/01/18 which are small, so they still
-        # run over every symbol.
+        # CACT06 (cash dividend announcements) is the only source with the true
+        # ex-date and the real amount. Both modes now read it for every symbol
+        # they cover: the old per-symbol filter ("corporateactions is
+        # incomplete") hid payments that exist only as announcements, because a
+        # symbol with *some* priced dividends counted as complete. Split, bonus
+        # and rights come from CACT21/17/01/18, which are small.
         if listing is not None:
             # Windowed: only ~76 filings, so take them all. Filtering here would
             # drop filings for symbols whose corporateactions row happens to be
@@ -1300,19 +1432,13 @@ def main():
             dividend_codes = wanted
             _log.info("windowed run: reading all %d CACT06 filings", len(listing.get("CACT06", [])))
         else:
-            # Full history: 11k filings, so only spend detail fetches where
-            # corporateactions is demonstrably incomplete - PLUS the few symbols
-            # that have a future ex-date. Future dividends are stored in
-            # sgx_dividend too, and without their CACT06 rows their amounts can
-            # be understated: one distribution is often several components
-            # (W05 2026-10-29 is 0.01 + 0.03), and corporateactions alone may
-            # only carry some of them. ~17 extra fetches, so it is cheap.
-            today_iso = datetime.date.today().isoformat()
-            forward_symbols = {r["symbol"].replace(".SI", "") for r in records["sgx_dividend"]
-                               if r["date"] > today_iso}
-            dividend_codes = set(incomplete) | forward_symbols
-            _log.info("CACT06 needed for %d symbols (corporateactions incomplete) "
-                      "+ %d with a future ex-date", len(incomplete), len(forward_symbols))
+            # Full history: read CACT06 for every symbol. The previous filter
+            # ("corporateactions is incomplete") silently dropped payments that
+            # only exist as announcements - 5WJ.SI 2026-05-07 was invisible
+            # because its other dividends were priced, so the symbol counted as
+            # complete. Measured cost: 7,302 detail pages, ~10 minutes weekly.
+            dividend_codes = wanted
+            _log.info("full-history run: reading CACT06 for all %d symbols", len(wanted))
         cact = cact_records(client, specs, wanted, counter_currency, rates=rates,
                             per_kind_wanted={"dividend": dividend_codes},
                             announcements=listing)
@@ -1323,14 +1449,23 @@ def main():
         # A windowed CACT read (--notices-window) sees only recent filings, so
         # corporateactions-only dates must NOT be written: they would overwrite
         # correct values with the incomplete source.
+        cact_dividends = cact.get("sgx_dividend", [])
         records["sgx_dividend"] = merge_dividend_sources(
-            records["sgx_dividend"], cact.get("sgx_dividend", []),
+            records["sgx_dividend"], cact_dividends,
             complete_cact_dates=(listing is None))
         records["sgx_ca_bonus"] = merge_sources(records["sgx_ca_bonus"], cact.get("sgx_ca_bonus", []),
                                                 key=lambda r: (r["symbol"], r["ex_date"]))
         records["sgx_right_issue"] = merge_sources(records["sgx_right_issue"], cact.get("sgx_right_issue", []),
                                                    key=lambda r: (r["symbol"], r["ex_date"]))
         records["sgx_stock_split"] = cact.get("sgx_stock_split", [])
+
+    # Never write a dividend the table already carries, and never downgrade a
+    # stored multi-tranche total with a single corporateactions component.
+    # Runs before the preview so a dry run shows what would really change.
+    if not args.skip_cact:
+        records["sgx_dividend"] = drop_already_covered(
+            records["sgx_dividend"], stored_dividends(symbols),
+            reference_rows=cact_dividends)
 
     records = attach_cum_dates(records, sessions)
 
@@ -1375,9 +1510,23 @@ def main():
             if not args.yes:
                 raise SystemExit("Refusing to write without --yes")
             for table, rows in records.items():
+                if args.dividends_only and table != "sgx_dividend":
+                    _log.info("%s: %d rows not written (--dividends-only)", table, len(rows))
+                    continue
                 write_table(table, rows)
         else:
             _log.info("DRY RUN: nothing written. Pass --write --yes to upsert.")
+
+        # After the write, not before: a partial run is still worth storing, but
+        # it must not report success. A sticky ban shows up here as one number.
+        attempted, failed = DETAIL_STATS["attempted"], DETAIL_STATS["failed"]
+        if failed:
+            _log.warning("%d of %d detail pages failed; those components are missing "
+                         "from this run", failed, attempted)
+        if attempted and failed / attempted > DETAIL_FAIL_RATIO:
+            raise SystemExit(f"detail failure ratio {failed}/{attempted} exceeds "
+                             f"{DETAIL_FAIL_RATIO:.0%}; the rows above are incomplete. "
+                             "Re-run once the block clears.")
     finally:
         ca.close()
         if announce_client is not None:

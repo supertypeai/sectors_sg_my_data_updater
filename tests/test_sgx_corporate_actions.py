@@ -298,8 +298,8 @@ def test_detail_failure_is_fatal_not_silently_partial(monkeypatch):
         assert "403" in str(exc)
 
 
-def test_failed_detail_aborts_the_whole_cact_run(monkeypatch):
-    """Skipping a failed page must not shrink the table quietly."""
+def test_failed_detail_is_counted_and_skipped(monkeypatch):
+    """One banned page must not throw away the rest, but the loss is recorded."""
     client = ca.AnnouncementClient.__new__(ca.AnnouncementClient)
     monkeypatch.setattr(client, "list", lambda sub, **kw: [
         {"url": "u1", "title": "New", "submission_date": "20260101",
@@ -310,12 +310,27 @@ def test_failed_detail_aborts_the_whole_cact_run(monkeypatch):
         raise RuntimeError("HTTP 403 (banned)")
 
     monkeypatch.setattr(client, "detail", boom)
-    try:
-        ca.cact_records(client, {"CACT06": "dividend"}, {"AAA"}, {"AAA.SI": "SGD"})
-        raise AssertionError("expected the run to abort")
-    except RuntimeError as exc:
-        assert "403" in str(exc)
+    monkeypatch.setattr(ca, "DETAIL_STATS", {"attempted": 0, "failed": 0})
+    out = ca.cact_records(client, {"CACT06": "dividend"}, {"AAA"}, {"AAA.SI": "SGD"})
+    assert out["sgx_dividend"] == []
+    assert ca.DETAIL_STATS == {"attempted": 1, "failed": 1}
 
+
+def test_drop_already_covered_protects_stored_rows():
+    stored = {("X.SI", "2020-05-19"): {"dividend": 0.02, "source": "sgx_cact"},
+              ("X.SI", "2020-07-06"): {"dividend": 0.0039, "source": "sgx_corporateactions"}}
+    # a stored multi-tranche total is never replaced by a single component
+    assert ca.drop_already_covered(
+        [{"symbol": "X.SI", "date": "2020-05-19", "dividend": 0.00087}], stored) == []
+    # another ex-date of a stored CA reference is dropped
+    ref = [{"symbol": "X.SI", "date": "2020-07-01", "dividend": 0.0052, "reference": "R1"},
+           {"symbol": "X.SI", "date": "2020-07-06", "dividend": 0.0039, "reference": "R1"}]
+    assert ca.drop_already_covered(
+        [{"symbol": "X.SI", "date": "2020-07-01", "dividend": 0.0052, "reference": "R1"}],
+        stored, reference_rows=ref) == []
+    # a new payout far from history is kept
+    assert ca.drop_already_covered(
+        [{"symbol": "X.SI", "date": "2026-05-07", "dividend": 0.02}], stored)
 
 def test_amounts_are_converted_to_sgd():
     """The table has no currency column and its sibling idx_dividend holds IDR,
