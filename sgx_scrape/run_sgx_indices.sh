@@ -2,7 +2,7 @@
 # Local runner for the SGX index pipeline (levels + hygiene + membership).
 #
 #   ./sgx_scrape/run_sgx_indices.sh levels       # daily: last month, upsert
-#   ./sgx_scrape/run_sgx_indices.sh membership   # weekly: STI + Next 50 tags
+#   ./sgx_scrape/run_sgx_indices.sh membership   # weekly: STI/Next50 + S-REIT Leaders/Low Carbon 40/MSCI SG
 #   ./sgx_scrape/run_sgx_indices.sh prune        # weekly: drop null/zero-price rows
 #   ./sgx_scrape/run_sgx_indices.sh all          # prune -> levels -> membership
 #

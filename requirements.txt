@@ -13,3 +13,5 @@ requests-cache
 requests-ratelimiter
 pdfplumber
 openai
+
+pypdf==6.16.2
