@@ -429,10 +429,11 @@ def _fetch_historic_single(symbol: str, period: str, is_reit: bool = False, fx: 
 
 def _fetch_intraday_single(symbol: str, is_reit: bool = False, fx: float = 1.0) -> pd.DataFrame:
     """Daily bars rebuilt from intraday ticks over INTRADAY_PERIOD. `vl` is
-    cumulative, so a session's volume is its last tick value; OHLC come from the
+    cumulative, so a session's volume is its highest tick value (depositary receipts
+    and preference shares end on an overnight tick reset to 0); OHLC come from the
     tick last-price (the first tick is the pre-open reference, so open is only
-    approximate). Sessions without a real print (vl==0) are dropped - SGX emits a
-    flat zero-volume bar for every counter, stale for those that never traded."""
+    approximate). Sessions without a real print are returned with volume 0, but SGX's
+    flat bar for them can carry a stale price: build_intraday_fill must replace it."""
     try:
         records = []
         errors = 0
@@ -461,7 +462,7 @@ def _fetch_intraday_single(symbol: str, is_reit: bool = False, fx: float = 1.0) 
             return pd.DataFrame()
         df = pd.DataFrame(records).sort_values("trading_time")
         df["lt"] = pd.to_numeric(df["lt"], errors="coerce")
-        df["vl"] = pd.to_numeric(df["vl"], errors="coerce").fillna(0)
+        df["vl"] = pd.to_numeric(df["vl"], errors="coerce")
         df["date"] = df["trading_time"].str[:8]
         grouped = df.groupby("date")
         out = pd.DataFrame({
@@ -469,9 +470,10 @@ def _fetch_intraday_single(symbol: str, is_reit: bool = False, fx: float = 1.0) 
             "high": grouped["lt"].max(),
             "low": grouped["lt"].min(),
             "close": grouped["lt"].last(),
-            "volume": grouped["vl"].last(),
+            "volume": grouped["vl"].max(),
         }).reset_index()
-        out = out[out["volume"] > 0]
+        # An unreported volume is unknown, not zero, so it never counts as "no trades".
+        out = out.dropna(subset=["close", "volume"])
         if out.empty:
             return pd.DataFrame()
         out["date"] = pd.to_datetime(out["date"], format="%Y%m%d").dt.strftime("%Y-%m-%d")
@@ -589,10 +591,34 @@ def _fill_secondary_counter_market_cap(latest_df: pd.DataFrame, base_df: pd.Data
     return latest_df
 
 
+def _carry_untraded(untraded: pd.DataFrame, hist_df: pd.DataFrame, traded: pd.DataFrame) -> pd.DataFrame:
+    """Rows for counters with no trades in a session the historic API skipped: last
+    known close, volume 0, which is how that API reports them. A session it does
+    carry needs none, as it already lists untraded counters. A counter absent from
+    the last historic session before the gap (delisted, suspended) gets none either."""
+    if untraded.empty or hist_df.empty:
+        return pd.DataFrame()
+    hist_dates = sorted(hist_df["date"].unique())
+    listed = set(zip(hist_df["symbol"], hist_df["date"]))
+    known = pd.concat([hist_df, traded], ignore_index=True).sort_values("date")
+    closes = {sym: g for sym, g in known.groupby("symbol")}
+    rows = []
+    for sym, date in zip(untraded["symbol"], untraded["date"]):
+        before = [d for d in hist_dates if d < date]
+        if date in hist_dates or not before or (sym, before[-1]) not in listed:
+            continue
+        prior = closes[sym]
+        close = prior.loc[prior["date"] < date, "close"].iloc[-1]
+        rows.append({"symbol": sym, "date": date, "open": close, "high": close,
+                     "low": close, "close": close, "volume": 0})
+    return pd.DataFrame(rows)
+
+
 def build_intraday_fill(base_df: pd.DataFrame, hist_df: pd.DataFrame) -> pd.DataFrame:
     """Insert-only rows for the newest BACKFILL_SESSIONS sessions the historic API
     has not returned. Historic always wins: every (symbol, date) it already carries
-    is dropped here, so this can only ADD a missing bar, never overwrite one."""
+    is dropped here, so this can only ADD a missing bar, never overwrite one.
+    Counters that did not trade get their last known close with volume 0."""
     api_symbols = base_df["api_symbol"].tolist()
     fx_by_symbol = _fx_by_symbol(base_df)
     fx_by_code = {code: fx_by_symbol[sym] for sym, code in zip(base_df["symbol"], base_df["api_symbol"])}
@@ -615,8 +641,9 @@ def build_intraday_fill(base_df: pd.DataFrame, hist_df: pd.DataFrame) -> pd.Data
     # 02:00 SGT next day), so a session dated today (SGT) is still trading and is
     # left to the next run. The in-progress bar is never written.
     today_sgt = datetime.now(SGT).date()
+    # A session counts only if some counter traded, so a market holiday gets no rows.
     completed = sorted(
-        d for d in intr["date"].unique()
+        d for d in intr.loc[intr["volume"] > 0, "date"].unique()
         if datetime.strptime(d, "%Y-%m-%d").date() < today_sgt
     )
     sessions = completed[-BACKFILL_SESSIONS:]
@@ -626,9 +653,13 @@ def build_intraday_fill(base_df: pd.DataFrame, hist_df: pd.DataFrame) -> pd.Data
     window = set(sessions)
     hist_keys = set(zip(hist_df["symbol"], hist_df["date"])) if not hist_df.empty else set()
     scoped = intr[intr["date"].isin(window)]
-    keep = [(sym, date) not in hist_keys for sym, date in zip(scoped["symbol"], scoped["date"])]
-    fill = scoped[np.array(keep)].drop_duplicates(subset=["symbol", "date"], keep="last")
-    logger.info(f"Intraday fill: {len(fill)} row(s) for session(s) {sessions} (historic precedence kept).")
+    keep = np.array([(sym, date) not in hist_keys for sym, date in zip(scoped["symbol"], scoped["date"])], dtype=bool)
+    missing = scoped[keep].drop_duplicates(subset=["symbol", "date"], keep="last")
+    traded = missing[missing["volume"] > 0]
+    carried = _carry_untraded(missing[missing["volume"] == 0], hist_df, intr[intr["volume"] > 0])
+    fill = traded if carried.empty else pd.concat([traded, carried], ignore_index=True)
+    logger.info(f"Intraday fill: {len(fill)} row(s) for session(s) {sessions} "
+                f"({len(traded)} traded, {len(carried)} carried; historic precedence kept).")
     return fill
 
 
