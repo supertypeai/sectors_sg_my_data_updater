@@ -204,6 +204,86 @@ def test_scrip_replacements_keep_only_the_last_broadcast_ex_date(monkeypatch):
                          rates={"SGD": 1.0})
     assert [r["date"] for r in out["sgx_dividend"]] == ["2020-06-24"]
 
+def _cact_client(monkeypatch, sub, filings):
+    """filings: (url, submission_date, broadcast_date_time, code, detail).
+
+    Only `sub` listings are returned; another subcategory gets an empty page."""
+    client = ca.AnnouncementClient.__new__(ca.AnnouncementClient)
+    detail = {f[0]: f[4] for f in filings}
+    monkeypatch.setattr(client, "list", lambda s, **kw: [
+        {"url": u, "title": "T", "submission_date": sd,
+         "broadcast_date_time": t, "issuers": [{"stock_code": code}]}
+        for u, sd, t, code, _ in filings] if s == sub else [])
+    monkeypatch.setattr(client, "detail", lambda url: detail[url])
+    return client
+
+def test_replacement_with_changed_rate_replaces_the_original(monkeypatch):
+    # JYEU 2024-02-08: each ref was first filed 2.095 (cents read as dollars)
+    # then REPL'd to 0.020424 / 0.000526. The originals must not survive.
+    def d(ref, pt, rate):
+        return {"Corporate Action Reference": ref, "Ex Date": "08/02/2024",
+                "Record Date": "09/02/2024", "Payment Type": pt,
+                "Net Rate (Per Share)": f"SGD {rate}",
+                "Gross Rate (Per Share)": f"SGD {rate}"}
+    client = _cact_client(monkeypatch, ca.SCRIP_SUB, [
+        ("u1", "20240201", 1, "AAA", d("FWQ4", "Payment Rate in Gross", "2.095")),
+        ("u2", "20240201", 2, "AAA", d("1DVX", "Tax Exempted", "2.095")),
+        ("u3", "20240202", 3, "AAA", d("FWQ4", "Payment Rate in Gross", "0.020424")),
+        ("u4", "20240202", 4, "AAA", d("1DVX", "Tax Exempted", "0.000526")),
+    ])
+    out = ca.cact_records(client, {ca.SCRIP_SUB: "dividend"}, {"AAA"}, {"AAA.SI": "SGD"},
+                          rates={"SGD": 1.0})
+    assert sorted(r["dividend"] for r in out["sgx_dividend"]) == [0.000526, 0.020424]
+    merged = ca.merge_dividend_sources([], out["sgx_dividend"], complete_cact_dates=True)
+    assert abs(merged[0]["dividend"] - 0.02095) < 1e-9
+
+def test_replacement_with_changed_currency_replaces_the_original(monkeypatch):
+    # 5UL 2024-11-26: same ref/submission_date, USD 0.111 REPL'd to SGD 0.1488.
+    # Broadcast time, not submission_date, decides the winner.
+    def d(rate):
+        return {"Corporate Action Reference": "CAPMNH", "Ex Date": "26/11/2024",
+                "Record Date": "27/11/2024", "Payment Type": "Tax Exempted (1-tier)",
+                "Net Rate (Per Share)": rate, "Gross Rate (Per Share)": rate}
+    client = _cact_client(monkeypatch, "CACT06", [
+        ("u1", "20241119", 1, "AAA", d("USD 0.111")),
+        ("u2", "20241119", 2, "AAA", d("USD 0.111")),
+        ("u3", "20241119", 3, "AAA", d("SGD 0.1488")),
+    ])
+    out = ca.cact_records(client, {"CACT06": "dividend"}, {"AAA"}, {"AAA.SI": "SGD"},
+                          rates={"SGD": 1.0, "USD": 1.3008})
+    assert [r["dividend"] for r in out["sgx_dividend"]] == [0.1488]
+    # With the capital distribution component the total stays 0.3078, not 0.452.
+    corp = [{"symbol": "AAA.SI", "date": "2024-11-26", "dividend": 0.3078,
+             "_components": [0.159, 0.1488], "source": "sgx_corporateactions"}]
+    merged = ca.merge_dividend_sources(corp, out["sgx_dividend"], complete_cact_dates=True)
+    assert abs(merged[0]["dividend"] - 0.3078) < 1e-9
+
+def test_same_broadcast_currency_variants_are_all_kept(monkeypatch):
+    # A dividend offered in two currencies in one broadcast is two components.
+    def d(rate):
+        return {"Corporate Action Reference": "R2", "Ex Date": "01/03/2026",
+                "Payment Type": "Tax Exempted", "Option Currency": rate.split()[0],
+                "Net Rate (Per Share)": rate, "Gross Rate (Per Share)": rate}
+    client = _cact_client(monkeypatch, "CACT06", [
+        ("u1", "20260201", 5, "AAA", d("SGD 0.10")),
+        ("u2", "20260201", 5, "AAA", d("USD 0.075")),
+    ])
+    out = ca.cact_records(client, {"CACT06": "dividend"}, {"AAA"}, {"AAA.SI": "SGD"},
+                          rates={"SGD": 1.0, "USD": 1.3008})
+    assert sorted(round(r["dividend"], 6) for r in out["sgx_dividend"]) == [0.09756, 0.1]
+
+def test_split_replacement_with_changed_ratio_replaces_the_original(monkeypatch):
+    # Same replacement rule for non-dividend kinds: newest ratio wins.
+    def d(ratio):
+        return {"Corporate Action Reference": "S1", "Ex Date": "04/09/2026",
+                "Distribution Ratio (New: Old)": ratio}
+    client = _cact_client(monkeypatch, "CACT21", [
+        ("u1", "20260626", 1, "AAA", d("2:1")),
+        ("u2", "20260627", 2, "AAA", d("4:1")),
+    ])
+    out = ca.cact_records(client, {"CACT21": "split"}, {"AAA"}, {"AAA.SI": "SGD"})
+    assert [r["split_ratio"] for r in out["sgx_stock_split"]] == [4.0]
+
 
 def test_combine_same_day_prefers_a_stated_total_over_components():
     # XZL 2025-03-06 arrives as 0.00248, 0.006 and their total 0.00848.

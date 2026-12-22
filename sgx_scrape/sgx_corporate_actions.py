@@ -755,29 +755,40 @@ def cact_records(client, spec_map, wanted, counter_currency=None,
                 ref = fields.get("Corporate Action Reference")
                 if not ref:
                     continue
-                # One corporate-action ref can cover several filings: the same
-                # dividend offered in two currencies, or a replacement. Key on
-                # the announced dates as well so they do not collapse.
-                # A scrip filing is replaced several times with a moving Ex Date
-                # (B73 2020: 04/05, 24/06, 01/07 under one ref), so only the
-                # last broadcast counts and the dates stay out of its key.
-                scrip = sub == SCRIP_SUB
-                stamp = (sub, (ann.get("broadcast_date_time") or 0) if scrip
-                         else ann["submission_date"])
+                # One corporate-action ref is one distribution component. A
+                # replacement filing (REPL) re-broadcasts the same ref with a
+                # corrected rate, currency or Ex Date (JYEU 2024-02-08: 2.095 ->
+                # REPL 0.020424), so rate and dates are payload, not identity.
+                # Identity = (kind, code, ref, Payment Type); only filings from
+                # the latest broadcast survive. Filings sharing that exact
+                # broadcast are variants (e.g. one dividend offered in two
+                # currencies) and are all kept.
+                stamp = ann.get("broadcast_date_time")
+                if not stamp:
+                    try:
+                        stamp = int(datetime.datetime.strptime(
+                            ann.get("submission_date") or "", "%Y%m%d"
+                        ).replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
+                    except (TypeError, ValueError):
+                        stamp = 0
                 for code in codes:
-                    key = (kind, code, ref,
-                           None if scrip else fields.get("Ex Date"),
-                           None if scrip else fields.get("Record Date"),
-                           fields.get("Option Currency"),
-                           fields.get("Gross Rate (Per Share)"))
+                    key = (kind, code, ref, fields.get("Payment Type") or "")
+                    variant = (fields.get("Option Currency"),
+                               fields.get("Gross Rate (Per Share)"),
+                               fields.get("Net Rate (Per Share)"))
+                    entry = {"fields": fields, "submitted": stamp,
+                             "code": code, "kind": kind, "sub": sub,
+                             "variant": variant}
                     previous = best.get(key)
-                    if previous is None or stamp > previous["submitted"]:
-                        best[key] = {"fields": fields, "submitted": stamp,
-                                     "code": code, "kind": kind, "sub": sub}
+                    if previous is None or stamp > previous[0]["submitted"]:
+                        best[key] = [entry]
+                    elif stamp == previous[0]["submitted"]:
+                        if variant not in {e["variant"] for e in previous}:
+                            previous.append(entry)
 
     out = defaultdict(list)
-    for key, entry in best.items():
-        kind, code = key[0], key[1]
+    for entry in [e for group in best.values() for e in group]:
+        kind, code = entry["kind"], entry["code"]
         f = entry["fields"]
         symbol = code + ".SI"
         ex_date = _parse_detail_date(f.get("Ex Date"))
